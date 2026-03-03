@@ -5,6 +5,8 @@ import random
 import time
 import base64
 import json
+from PIL import Image
+from io import BytesIO
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
@@ -32,7 +34,7 @@ def get_api_key():
     return "7aa8121d-6e06-43b1-94a5-e31af65e6413"
 
 # ==========================================
-# 网络请求工具 (增强版)
+# 网络请求工具
 # ==========================================
 
 def get_session():
@@ -48,30 +50,53 @@ def get_session():
     return session
 
 def download_image_to_bytes(url):
-    """下载图片"""
     if not url: return None
     try:
-        # 使用 Session 以复用连接
         session = get_session()
-        response = session.get(url, timeout=15)
+        response = session.get(url, timeout=10)
         response.raise_for_status()
         return response.content
-    except Exception as e:
-        st.error(f"图片下载失败: {e}")
+    except Exception:
         return None
+
+def compress_image(image_bytes, max_size=1024):
+    """压缩图片，加快上传和分析速度"""
+    try:
+        img = Image.open(BytesIO(image_bytes))
+        # 如果是 RGBA (png), 转 RGB
+        if img.mode == 'RGBA':
+            img = img.convert('RGB')
+            
+        # 计算缩放比例
+        width, height = img.size
+        if max(width, height) > max_size:
+            ratio = max_size / max(width, height)
+            new_width = int(width * ratio)
+            new_height = int(height * ratio)
+            img = img.resize((new_width, new_height), Image.Resampling.LANCZOS)
+        
+        # 转回 bytes
+        buffer = BytesIO()
+        img.save(buffer, format="JPEG", quality=85)
+        return buffer.getvalue()
+    except Exception as e:
+        print(f"压缩失败: {e}")
+        return image_bytes # 失败则返回原图
 
 def encode_image_to_base64(image_bytes):
     return base64.b64encode(image_bytes).decode('utf-8')
 
 def upload_image_to_tmp(image_bytes):
-    """上传到 tmpfiles.org (增加重试)"""
+    """上传到 tmpfiles.org"""
     url = "https://tmpfiles.org/api/v1/upload"
     session = get_session()
     
+    # 再次尝试压缩以确保上传成功率
+    compressed_bytes = compress_image(image_bytes, max_size=800)
+    
     for _ in range(3):
         try:
-            # 文件指针重置并不是必须的，因为我们传的是 bytes
-            files = {'file': ('uploaded.jpg', image_bytes, 'image/jpeg')}
+            files = {'file': ('uploaded.jpg', compressed_bytes, 'image/jpeg')}
             response = session.post(url, files=files, timeout=30)
             
             if response.status_code == 200:
@@ -79,42 +104,41 @@ def upload_image_to_tmp(image_bytes):
                 if data['status'] == 'success':
                     page_url = data['data']['url']
                     if "/dl/" not in page_url:
-                         raw_url = page_url.replace("tmpfiles.org/", "tmpfiles.org/dl/")
-                    else:
-                         raw_url = page_url
-                    return raw_url
+                         return page_url.replace("tmpfiles.org/", "tmpfiles.org/dl/")
+                    return page_url
         except Exception:
             time.sleep(1)
             continue
-            
-    st.error("图片上传服务暂不可用，请稍后重试。")
     return None
 
 # ==========================================
 # AI 核心功能
 # ==========================================
 
-def analyze_face_with_ark(api_key, image_bytes):
-    """使用 Ark LLM 分析脸型 (增强稳定性)"""
+def analyze_face_with_ark(api_key, image_bytes, status_container):
+    """使用 Ark LLM 分析脸型"""
     if not api_key: return None
 
-    base64_image = encode_image_to_base64(image_bytes)
+    # 1. 压缩图片
+    status_container.update(label="正在优化图片大小...", state="running")
+    compressed_bytes = compress_image(image_bytes)
+    base64_image = encode_image_to_base64(compressed_bytes)
     
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {api_key}"
     }
 
+    # 2. 构造 Prompt (精简版)
     prompt = """
-    你是一位资深发型设计师。请分析这张照片中人物的脸型特征。
-    请务必返回纯 JSON 格式，不要包含 markdown 标记或其他文字。
-    JSON 格式如下：
+    分析这张人像的脸型。返回JSON格式：
     {
-        "type": "脸型名称 (如圆脸、方脸等)",
-        "advice": "针对该脸型的发型设计建议 (50字以内)",
-        "color": "推荐的发色建议",
-        "keywords": ["关键词1", "关键词2"] 
+        "type": "脸型(如圆脸、方脸、长脸、鹅蛋脸)",
+        "advice": "发型建议(30字内)",
+        "color": "推荐发色",
+        "keywords": ["发型关键词1", "发型关键词2"] 
     }
+    只返回JSON。
     """
 
     payload = {
@@ -124,21 +148,19 @@ def analyze_face_with_ark(api_key, image_bytes):
                 "role": "user",
                 "content": [
                     {"type": "text", "text": prompt},
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": f"data:image/jpeg;base64,{base64_image}"}
-                    }
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{base64_image}"}}
                 ]
             }
         ],
-        "max_tokens": 1000
+        "max_tokens": 500 # 减少 token 数以加快速度
     }
 
     session = get_session()
     
+    # 3. 调用 API
+    status_container.update(label="AI 正在思考 (可能需要10秒)...", state="running")
     try:
-        # 大幅增加超时时间，适应跨国网络
-        response = session.post(ARK_CHAT_URL, headers=headers, json=payload, timeout=60)
+        response = session.post(ARK_CHAT_URL, headers=headers, json=payload, timeout=45)
         response.raise_for_status()
         result = response.json()
         content = result['choices'][0]['message']['content']
@@ -147,18 +169,16 @@ def analyze_face_with_ark(api_key, image_bytes):
                 
     except Exception as e:
         print(f"分析出错: {e}")
-        # 降级：如果 LLM 失败，使用 Mock 数据，保证流程不中断
-        st.warning(f"AI 分析连接超时，已切换到离线分析模式。")
-        time.sleep(1)
+        # 降级
         return {
             "type": "通用脸型",
-            "advice": "网络连接不稳定，为您推荐适合大多数人的修饰脸型发型。",
-            "color": "黑茶色或深棕色",
-            "keywords": ["韩式气垫烫", "八字刘海"]
+            "advice": "AI 连接超时，为您推荐通用百搭发型。",
+            "color": "深棕色",
+            "keywords": ["修饰脸型", "气质卷发"]
         }
 
 def call_ark_image_gen(api_key, prompt):
-    """调用 Ark API 生成图片 (Text-to-Image)"""
+    """调用 Ark API 生成图片"""
     if not api_key: return None
     
     headers = {
@@ -171,9 +191,9 @@ def call_ark_image_gen(api_key, prompt):
         "prompt": prompt,
         "sequential_image_generation": "disabled",
         "response_format": "url",
-        "size": "2K",
+        "size": "1024*1024", # 使用标准比例
         "stream": False,
-        "watermark": True
+        "watermark": False
     }
     
     session = get_session()
@@ -188,7 +208,7 @@ def call_ark_image_gen(api_key, prompt):
     return None
 
 def call_ark_img2img_api(api_key, prompt, image_bytes):
-    """调用 Ark API 图生图 (Image-to-Image)"""
+    """调用 Ark API 图生图"""
     if not api_key: return None
 
     # 上传图片获取 URL
@@ -196,6 +216,7 @@ def call_ark_img2img_api(api_key, prompt, image_bytes):
         image_url = upload_image_to_tmp(image_bytes)
     
     if not image_url:
+        st.error("图片上传失败，无法生成试戴图。")
         return None
 
     headers = {
@@ -209,34 +230,33 @@ def call_ark_img2img_api(api_key, prompt, image_bytes):
         "image": image_url, 
         "sequential_image_generation": "disabled",
         "response_format": "url",
-        "size": "2K",
+        "size": "1024*1024",
         "stream": False,
-        "watermark": True
+        "watermark": False
     }
     
     session = get_session()
     try:
-        # 图生图通常更慢
         response = session.post(ARK_API_URL, headers=headers, json=payload, timeout=90)
         response.raise_for_status()
         result = response.json()
         if 'data' in result and len(result['data']) > 0:
             return result['data'][0]['url']
         else:
-            st.error(f"API 响应异常: {result}")
+            st.error(f"生成失败: {result}")
             return None
     except Exception as e:
-        st.error(f"生成失败: {e}")
+        st.error(f"请求超时: {e}")
         return None
 
 # ==========================================
 # Streamlit UI
 # ==========================================
 
-st.set_page_config(page_title="理发前必测挑战 v3.0", page_icon="💇‍♀️")
+st.set_page_config(page_title="理发前必测挑战 v3.1", page_icon="💇‍♀️")
 
 st.title("💇‍♀️ 理发前必测挑战 (AI Haircut)")
-st.markdown("AI 智能分析脸型 + 专属发型生成")
+st.caption("v3.1 极速版 - 自动压缩图片，优化响应速度")
 
 # 侧边栏
 with st.sidebar:
@@ -244,10 +264,9 @@ with st.sidebar:
     api_key_input = st.text_input("Ark API Key", type="password", value=get_api_key())
     if api_key_input:
         st.session_state["api_key"] = api_key_input
-    st.caption("v3.0 - 增强网络稳定性版")
 
 # 上传
-uploaded_file = st.file_uploader("📸 上传正脸照片", type=["jpg", "jpeg", "png"])
+uploaded_file = st.file_uploader("📸 上传正脸照片 (支持大图自动压缩)", type=["jpg", "jpeg", "png"])
 
 if uploaded_file is not None:
     st.image(uploaded_file, caption="您的照片", width=300)
@@ -262,46 +281,51 @@ if uploaded_file is not None:
         uploaded_file.seek(0)
         file_bytes = uploaded_file.read()
         
-        with st.spinner("AI 正在分析... (如遇网络卡顿请耐心等待)"):
-            result = analyze_face_with_ark(api_key, file_bytes)
+        # 使用 status 显示多步进度
+        with st.status("AI 正在工作中...", expanded=True) as status:
+            
+            # 1. 分析脸型
+            result = analyze_face_with_ark(api_key, file_bytes, status)
             
             if result:
                 st.session_state.face_result = result
                 st.session_state.analysis_done = True
+                status.write(f"✅ 脸型分析完成: {result.get('type')}")
                 
-                # 直接使用 Ark 生成参考图，不再依赖 DuckDuckGo
-                # 这样更稳定，不会出现 403 错误
+                # 2. 生成参考图
+                status.update(label="正在为您设计专属发型 (生成参考图)...", state="running")
+                
                 keywords = result.get('keywords', ['hairstyle'])
                 advice = result.get('advice', 'fashion hair')
                 
                 prompts = [
-                    f"A high quality portrait of a woman, hairstyle: {keywords[0]} with {advice}, studio lighting, 8k",
-                    f"A photorealistic portrait, hairstyle: {keywords[-1]}, fashion magazine style",
-                    f"A realistic portrait of a person with {result.get('type','')} face shape, wearing a suitable hairstyle, elegant"
+                    f"A high quality portrait of a woman, hairstyle: {keywords[0]}, {advice}, soft lighting, 8k",
+                    f"A photorealistic portrait, hairstyle: {keywords[-1]}, fashion style",
+                    f"A realistic portrait, hairstyle suitable for {result.get('type','')} face"
                 ]
                 
                 refs = []
-                progress_bar = st.progress(0)
-                
+                # 并行生成太慢，改为串行显示进度
                 for i, p in enumerate(prompts):
+                    status.write(f"正在生成第 {i+1}/3 款发型推荐...")
                     img_url = call_ark_image_gen(api_key, p)
                     if img_url:
                         refs.append({"id": i+1, "desc": f"AI 推荐 {i+1}", "url": img_url, "prompt": p})
                     else:
-                        # 占位图
                         refs.append({"id": i+1, "desc": "生成超时", "url": "https://via.placeholder.com/300?text=Timeout", "prompt": p})
-                    progress_bar.progress((i + 1) / 3)
                 
                 st.session_state.references = refs
+                status.update(label="✅ 全部完成！", state="complete", expanded=False)
+            else:
+                status.update(label="❌ 分析失败", state="error")
+                st.error("分析失败，请检查 API Key 或重试。")
 
     if st.session_state.analysis_done and st.session_state.face_result:
         res = st.session_state.face_result
         st.success(f"**诊断：{res.get('type', '未知')}**")
         st.info(f"{res.get('advice', '')}")
         
-        if not st.session_state.references:
-            st.warning("生成参考图失败，请检查网络或重试。")
-        else:
+        if st.session_state.references:
             cols = st.columns(3)
             ref_options = [f"方案 {r['id']}" for r in st.session_state.references]
             selected_option = st.radio("选择发型：", ref_options, horizontal=True)
@@ -318,9 +342,11 @@ if uploaded_file is not None:
                 with st.spinner("正在生成... (这步比较慢，请稍候)"):
                     uploaded_file.seek(0)
                     file_bytes = uploaded_file.read()
+                    # 同样先压缩再图生图
+                    compressed_bytes = compress_image(file_bytes, max_size=1024)
                     
                     final_prompt = f"A high-quality portrait, merging the user's face with the hairstyle: {selected_ref.get('prompt')}. Photorealistic, 8k."
-                    result_url = call_ark_img2img_api(api_key, final_prompt, file_bytes)
+                    result_url = call_ark_img2img_api(api_key, final_prompt, compressed_bytes)
                     
                     if result_url:
                         st.image(result_url, caption="最终效果", width=500)
